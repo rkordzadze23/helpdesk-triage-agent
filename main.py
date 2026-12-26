@@ -9,6 +9,7 @@ import json
 import sys
 
 from agent import MODEL, HelpdeskAgent, OllamaError, check_ollama_ready
+from system_tools import psutil_available
 from tools import KnowledgeBaseError, load_knowledge_base
 
 DEBUG = "--debug" in sys.argv
@@ -17,11 +18,11 @@ DEBUG = "--debug" in sys.argv
 def show_tool_call(name: str, arguments, result: dict) -> None:
     """Print a visible trace so you can SEE that the LLM chose to call the tool."""
     print(f"\n  [tool call] {name}({json.dumps(arguments, ensure_ascii=False)})")
-    if result.get("status") == "ok":
+    if result.get("status") == "ok" and "results" in result:  # knowledge-base search
         ids = ", ".join(f"{r['id']} ({r['title']})" for r in result["results"])
         print(f"  [tool result] {len(result['results'])} entr{'y' if len(result['results']) == 1 else 'ies'}: {ids}")
-    else:
-        print(f"  [tool result] {result.get('status')}: {result.get('message')}")
+    else:  # system tools and errors
+        print(f"  [tool result] {result.get('status')}: {result.get('summary') or result.get('message', '')}")
     if DEBUG:
         print("  [debug] " + json.dumps(result, ensure_ascii=False, indent=2))
 
@@ -40,6 +41,10 @@ def main() -> None:
         print(f"Knowledge base loaded: {len(entries)} entries.")
     except KnowledgeBaseError as exc:
         print(f"\n[Warning] {exc}\nThe agent will start, but it cannot look up troubleshooting entries.")
+
+    if not psutil_available():
+        print("\n[Warning] The 'psutil' library is missing, so get_system_status and "
+              "list_top_processes will report an error. Run: pip install -r requirements.txt")
 
     agent = HelpdeskAgent()
 

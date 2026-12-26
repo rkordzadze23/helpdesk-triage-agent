@@ -1,20 +1,33 @@
 """
-tools.py - the tool(s) the agent can call.
+tools.py - the tools the agent can call, and the registry that runs them.
 
 Contains:
-  * TOOL_DEFINITIONS : the tool description sent to the LLM (JSON schema).
-  * search_knowledge_base : the real tool - keyword search over knowledge_base.json.
-  * execute_tool : validates arguments from the LLM and runs the tool.
+  * TOOL_DEFINITIONS : the tool descriptions sent to the LLM (JSON schema), 4 tools.
+  * search_knowledge_base : keyword search over knowledge_base.json (defined here).
+  * the 3 system tools (get_system_status, list_top_processes, check_network)
+    live in system_tools.py and are registered here.
+  * execute_tool : looks the tool up, validates the arguments and runs it.
 
 IMPORTANT design point: this file does NOT decide WHEN a tool is used.
 That decision is made by the LLM in agent.py. The code here only
-validates the arguments and runs the search when the LLM asks for it.
+validates the arguments and runs the tool when the LLM asks for it.
 """
 
 import json
 import re
 from pathlib import Path
 from typing import Any
+
+from system_tools import (
+    HARD_MAX_PROCESSES,
+    PROCESS_SORT_OPTIONS,
+    check_network,
+    get_system_status,
+    list_top_processes,
+    validate_network_arguments,
+    validate_process_arguments,
+    validate_status_arguments,
+)
 
 KB_PATH = Path(__file__).parent / "knowledge_base.json"
 
@@ -65,7 +78,66 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "required": ["query"],
             },
         },
-    }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_system_status",
+            "description": (
+                "Measure the current state of THIS computer (read-only): CPU load, RAM usage, "
+                "free space on the system drive and uptime since the last boot. Use it when the "
+                "user reports a slow, laggy or freezing computer, a full disk, or asks how much "
+                "RAM/CPU/disk is in use. Takes no parameters."
+            ),
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_top_processes",
+            "description": (
+                "List the programs that currently use the most memory or CPU on THIS computer "
+                "(read-only). Use it to find WHICH program is behind high RAM or CPU usage, "
+                "for example after the user or get_system_status shows high usage."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "sort_by": {
+                        "type": "string",
+                        "enum": list(PROCESS_SORT_OPTIONS),
+                        "description": "'memory' (default) or 'cpu'.",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": f"How many programs to return (1-{HARD_MAX_PROCESSES}). Default 5.",
+                    },
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "check_network",
+            "description": (
+                "Test the network connection of THIS computer in three steps: (1) connect to a "
+                "public IP address, (2) DNS lookup of a host name, (3) connect to that host. It "
+                "shows where the connection breaks. Use it when the user says there is no internet, "
+                "Wi-Fi problems, a website does not open, or DNS errors."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "hostname": {
+                        "type": "string",
+                        "description": "Host name to test, e.g. 'example.com' (default). Host name only, not a URL.",
+                    },
+                },
+            },
+        },
+    },
 ]
 
 
@@ -208,19 +280,33 @@ def validate_search_arguments(arguments: Any) -> tuple[dict[str, Any] | None, st
     return {"query": query, "max_results": max_results}, None
 
 
+# name -> (argument validator, function). Validators return clean arguments that
+# match the keyword arguments of the function.
+TOOLS = {
+    "search_knowledge_base": (validate_search_arguments, search_knowledge_base),
+    "get_system_status": (validate_status_arguments, get_system_status),
+    "list_top_processes": (validate_process_arguments, list_top_processes),
+    "check_network": (validate_network_arguments, check_network),
+}
+
+
 def execute_tool(name: str, arguments: Any) -> dict[str, Any]:
     """
     Run a tool requested by the LLM. Never raises: problems are returned as
     {"status": "error", ...} so the LLM can see them and react honestly.
     """
-    if name != "search_knowledge_base":
-        return {"status": "error", "message": f"Unknown tool '{name}'. Available: search_knowledge_base."}
+    if name not in TOOLS:
+        return {"status": "error",
+                "message": f"Unknown tool '{name}'. Available tools: {', '.join(TOOLS)}."}
 
-    clean, error = validate_search_arguments(arguments)
+    validator, function = TOOLS[name]
+    clean, error = validator(arguments)
     if error:
-        return {"status": "error", "message": f"Invalid arguments: {error}"}
+        return {"status": "error", "message": f"Invalid arguments for {name}: {error}"}
 
     try:
-        return search_knowledge_base(clean["query"], clean["max_results"])
+        return function(**clean)
     except KnowledgeBaseError as exc:
         return {"status": "error", "message": f"Knowledge base unavailable: {exc}"}
+    except Exception as exc:  # last safety net: a tool bug must not crash the agent
+        return {"status": "error", "message": f"Tool '{name}' failed unexpectedly: {type(exc).__name__}: {exc}"}
